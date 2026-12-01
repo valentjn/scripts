@@ -27,8 +27,11 @@ There are two directions:
 - ``pull`` merges ``main`` into the computer branch, merges the computer branch into ``main`` (which should be a
   fast-forward merge), and copies the configuration parts of the upstream files to the local files.
 
-If no files are given on the command line, all files currently checked into ``main`` are used. If a local file is
-missing, an error is raised.
+The files to synchronize are the union of the local files at or below the given paths (if paths are given), the files
+of the state of the last sync (the computer branch), and the files in the ``main`` branch. If paths are given, this
+union is restricted to files at or below the given paths, so that only the given paths are synchronized. The branch
+file sets ensure that files that were deleted locally or in the repository since the last sync are still considered,
+while the local file set includes files that were created locally but are not yet known to the repository.
 
 If a merge results in conflicts and ``--force`` is not given, the user is asked to resolve the conflicts in the
 temporary checkout. With ``--force``, conflicts are resolved in favor of the local files when pushing and in favor of
@@ -78,6 +81,15 @@ class Direction(StrEnum):
     """Copy the configuration parts of the upstream files to the local files."""
 
 
+class FileAction(StrEnum):
+    """Action to perform on a file."""
+
+    DELETE = auto()
+    """Delete the file."""
+    WRITE = auto()
+    """Write the new text of the file, creating the file and its parent directories if necessary."""
+
+
 class GitError(Exception):
     """Exception that occurs when a Git call errors."""
 
@@ -99,12 +111,57 @@ class FileUpdate:
 
     path: Path
     """Path of the file to update."""
-    text: str
-    """New text of the file."""
     local: bool
     """Whether the file is a local file."""
+    action: FileAction = FileAction.WRITE
+    """Action to perform on the file."""
+    text: str = ""
+    """New text of the file. Ignored if :attr:`action` is :attr:`FileAction.DELETE`."""
     relative_to: Path | None = None
     """Directory to display the path relative to in log messages, or ``None`` to display the full path."""
+
+    @property
+    def display_local(self) -> str:
+        """Display name of the side the file is on."""
+        return "local" if self.local else "remote"
+
+    @property
+    def display_path(self) -> str:
+        """Path of the file to display in log messages."""
+        return (self.path.relative_to(self.relative_to) if self.relative_to else self.path).as_posix()
+
+    def describe_change(self, *, prospective: bool) -> str:
+        """Describe the change to be applied to the file.
+
+        :param prospective: Whether to describe that the file would be changed instead of that it is changed.
+        :return: Change description.
+        """
+        verb = "delete" if self.action == FileAction.DELETE else "create" if not self.path.is_file() else "update"
+        return f"would {verb}" if prospective else verb
+
+
+@dataclass
+class LocalFile:
+    """Local file, possibly deleted, with its configuration part."""
+
+    path: Path
+    """Path of the local file."""
+    text: str = ""
+    """Text of the local file. Empty if the file does not exist."""
+    match: re.Match[str] | None = None
+    """Match object of the configuration part of the local file, or ``None`` if the file does not exist."""
+
+    @classmethod
+    def read(cls, path: Path) -> LocalFile:
+        """Read the given local file, tolerating that it does not exist.
+
+        :param path: Path of the local file.
+        :return: The local file.
+        """
+        if not path.is_file():
+            return cls(path)
+        text = path.read_text()
+        return cls(path, text, PART_REGEX.search(text) or cast("re.Match[str]", WHOLE_FILE_REGEX.search(text)))
 
 
 def main(string_arguments: Sequence[str] | None = None) -> None:
@@ -192,7 +249,8 @@ def parse_arguments(string_arguments: Sequence[str] | None = None) -> Namespace:
         metavar="PATH",
         nargs="*",
         type=Path,
-        help="files and directories to synchronize (default: all files in the main branch)",
+        help="files and directories to synchronize (default: all involved files, i.e., the union of the files in "
+        "the computer and main branches and the files at or below the given paths)",
     )
     return parser.parse_args(string_arguments)
 
@@ -239,30 +297,36 @@ def push(
     """Push the configuration parts of the local files to the remote repository.
 
     :param repository_dir: Path of the cloned Git repository.
-    :param paths: Paths of the local files to synchronize. If empty, all files in the main branch are used.
+    :param paths: Paths of the local files to synchronize. If empty, all involved files are used.
     :param computer_branch: Name of the computer branch.
     :param message: Commit message to use.
     :param dry_run: Whether to perform a dry run without making changes.
     :param force: Whether to resolve conflicts in favor of the local files without asking for confirmation.
     :param interactive: Whether to ask before making changes.
     """
-    local_paths = resolve_local_paths(repository_dir, paths)
+    local_paths = resolve_local_paths(repository_dir, paths, computer_branch)
     if not local_paths:
-        _logger.warning("no files to synchronize (the main branch is empty, specify files explicitly)")
+        _logger.warning("no files to synchronize (specify paths explicitly for the first synchronization)")
         return
-    configs = {p: read_local_config(p) for p in local_paths}
-    checkout_computer_branch(repository_dir, computer_branch, create_from_root=True)
-    updates = [
-        FileUpdate(repository_dir / get_relative_path(local_path), config, local=False, relative_to=repository_dir)
-        for local_path, config in configs.items()
+    computer_branch_paths = set(get_branch_paths(repository_dir, computer_branch))
+    local_files = [LocalFile.read(p) for p in local_paths]
+    skipped_files = [
+        f.path for f in local_files if f.match is None and get_relative_path(f.path) not in computer_branch_paths
     ]
-    changed_updates = get_confirmed_updates(
-        repository_dir, computer_branch, updates, dry_run=dry_run, interactive=interactive
-    )
+    if skipped_files:
+        _logger.warning("skipping files that were not synchronized yet: %s", ", ".join(map(str, skipped_files)))
+    local_files = [f for f in local_files if f.match is not None or get_relative_path(f.path) in computer_branch_paths]
+    checkout_computer_branch(repository_dir, computer_branch, create_from_root=True)
+    updates = [build_push_update(repository_dir, f) for f in local_files]
+    changed_updates = get_confirmed_updates(updates, dry_run=dry_run, interactive=interactive)
     if changed_updates is None:
         return
-    write_updates(changed_updates, dry_run=dry_run)
-    if changed_updates:
+    file_writes = [u for u in changed_updates if u.action == FileAction.WRITE]
+    file_deletions = [u for u in changed_updates if u.action == FileAction.DELETE]
+    if file_writes or file_deletions:
+        write_updates(file_writes, dry_run=dry_run)
+        for file_deletion in file_deletions:
+            file_deletion.path.unlink(missing_ok=True)
         run_git(repository_dir, "add", "--all")
         run_git(repository_dir, "commit", "--message", message)
     else:
@@ -270,6 +334,22 @@ def push(
     run_git(repository_dir, "switch", MAIN_BRANCH)
     merge_branch(repository_dir, computer_branch, force=force)
     push_branches(repository_dir, computer_branch, dry_run=dry_run)
+
+
+def build_push_update(repository_dir: Path, file: LocalFile) -> FileUpdate:
+    """Build the update for the upstream file corresponding to the given local file.
+
+    :param repository_dir: Path of the cloned Git repository.
+    :param file: Local file.
+    :return: Update for the upstream file.
+    """
+    return FileUpdate(
+        repository_dir / get_relative_path(file.path),
+        local=False,
+        action=FileAction.WRITE if file.match else FileAction.DELETE,
+        text=file.match["config"] if file.match else "",
+        relative_to=repository_dir,
+    )
 
 
 def pull(
@@ -284,17 +364,17 @@ def pull(
     """Pull the configuration parts of the upstream files to the local files.
 
     :param repository_dir: Path of the cloned Git repository.
-    :param paths: Paths of the local files to synchronize. If empty, all files in the main branch are used.
+    :param paths: Paths of the local files to synchronize. If empty, all involved files are used.
     :param computer_branch: Name of the computer branch.
     :param force: Whether to resolve conflicts in favor of the main branch without asking for confirmation.
     :param dry_run: Whether to perform a dry run without making changes.
     :param interactive: Whether to ask before making changes.
     """
-    local_paths = resolve_local_paths(repository_dir, paths)
+    local_paths = resolve_local_paths(repository_dir, paths, computer_branch)
     if not local_paths:
-        _logger.warning("no files to synchronize (the main branch is empty, specify files explicitly)")
+        _logger.warning("no files to synchronize (specify paths explicitly for the first synchronization)")
         return
-    local_files = {p: read_local_file(p) for p in local_paths}
+    local_files = [LocalFile.read(p) for p in local_paths]
     checkout_computer_branch(repository_dir, computer_branch, create_from_root=False)
     merge_branch(repository_dir, MAIN_BRANCH, force=force)
     run_git(repository_dir, "switch", MAIN_BRANCH)
@@ -302,73 +382,87 @@ def pull(
     if subprocess.returncode != 0:
         msg = f"merging {computer_branch} into {MAIN_BRANCH} is not a fast-forward merge"
         raise GitError(msg, subprocess)
-    new_local_texts = {
-        p: f"{t[: m.start('config')]}{read_upstream_config(repository_dir, p)}{t[m.end('config') :]}"
-        for p, (t, m) in local_files.items()
-    }
     home_directory = get_home_directory()
+    computer_branch_paths = set(get_branch_paths(repository_dir, computer_branch))
     updates = [
-        FileUpdate(local_path, new_local_text, local=True, relative_to=home_directory)
-        for local_path, new_local_text in new_local_texts.items()
+        build_pull_update(
+            repository_dir,
+            f,
+            relative_to=home_directory,
+            in_computer_branch=get_relative_path(f.path) in computer_branch_paths,
+        )
+        for f in local_files
     ]
-    changed_updates = get_confirmed_updates(
-        repository_dir, computer_branch, updates, dry_run=dry_run, interactive=interactive
-    )
+    changed_updates = get_confirmed_updates(updates, dry_run=dry_run, interactive=interactive)
     if changed_updates is None:
         return
     write_updates(changed_updates, dry_run=dry_run)
     push_branches(repository_dir, computer_branch, dry_run=dry_run)
 
 
-def resolve_local_paths(repository_dir: Path, paths: Sequence[Path]) -> list[Path]:
+def build_pull_update(
+    repository_dir: Path, file: LocalFile, *, relative_to: Path, in_computer_branch: bool
+) -> FileUpdate:
+    """Build the update for a local file from the corresponding upstream file.
+
+    :param repository_dir: Path of the cloned Git repository.
+    :param file: Local file.
+    :param relative_to: Directory to display the path of the update relative to in log messages.
+    :param in_computer_branch: Whether the local file is contained in the computer branch, i.e., whether it was part of
+        the state of the last sync.
+    :return: Update for the local file.
+    """
+    local_path = file.path
+    upstream_path = repository_dir / get_relative_path(local_path)
+    if (file.match is None and in_computer_branch) or (file.match is not None and not upstream_path.is_file()):
+        return FileUpdate(local_path, local=True, action=FileAction.DELETE, relative_to=relative_to)
+    match = file.match
+    config = upstream_path.read_text()
+    return FileUpdate(
+        local_path,
+        local=True,
+        action=FileAction.WRITE,
+        text=f"{file.text[: match.start('config')]}{config}{file.text[match.end('config') :]}" if match else config,
+        relative_to=relative_to,
+    )
+
+
+def resolve_local_paths(repository_dir: Path, paths: Sequence[Path], computer_branch: str) -> list[Path]:
     """Resolve the local files to synchronize.
 
+    The files are the local files corresponding to the relative paths in the union of the computer branch, which is the
+    state of the last sync, the main branch, and the local files at or below the given paths.
+
     :param repository_dir: Path of the cloned Git repository.
-    :param paths: Paths given on the command line. If empty, all files in the main branch are used.
+    :param paths: Paths given on the command line. If empty, all files in all involved file sets are used.
+    :param computer_branch: Name of the computer branch.
     :return: Paths of the local files to synchronize.
     """
-    if paths:
-        return [q for p in paths for q in (p.rglob("*") if p.is_dir() else [p]) if q.is_file()]
-    output = run_git(repository_dir, "ls-tree", "--name-only", "-r", "main").stdout
+    paths = [path.resolve() for path in paths]
     home_directory = get_home_directory()
-    return [home_directory / p for p in output.splitlines() if p]
+    branch_relative_paths = {p for b in (computer_branch, MAIN_BRANCH) for p in get_branch_paths(repository_dir, b)}
+    local_relative_paths = {get_relative_path(p) for p in paths if p.is_file()} | {
+        get_relative_path(q) for p in paths if p.is_dir() for q in p.rglob("*") if q.is_file()
+    }
+    relative_paths = branch_relative_paths | local_relative_paths
+    if paths:
+        relative_paths = {p for p in relative_paths if any(p.is_relative_to(path) for path in paths)}
+    local_paths = [home_directory / relative_path for relative_path in relative_paths]
+    return sorted(local_paths)
 
 
-def read_local_config(local_path: Path) -> str:
-    """Read the configuration part of a local file.
-
-    :param local_path: Path of the local file.
-    :return: Configuration part of the local file (without the begin and end lines).
-    """
-    return read_local_file(local_path)[1]["config"]
-
-
-def read_local_file(local_path: Path) -> tuple[str, re.Match[str]]:
-    """Read a local file and extract its configuration part.
-
-    :param local_path: Path of the local file.
-    :return: Text of the local file and match object of the configuration part.
-    """
-    if not local_path.is_file():
-        msg = f"local file not found: {local_path}"
-        raise FileNotFoundError(msg)
-    text = local_path.read_text()
-    match = PART_REGEX.search(text) or cast("re.Match[str]", WHOLE_FILE_REGEX.search(text))
-    return text, match
-
-
-def read_upstream_config(repository_dir: Path, local_path: Path) -> str:
-    """Read the configuration part of the upstream file corresponding to the given local file.
+def get_branch_paths(repository_dir: Path, branch: str) -> list[Path]:
+    """Get the paths of the files in the given branch of the Git repository.
 
     :param repository_dir: Path of the cloned Git repository.
-    :param local_path: Path of the local file.
-    :return: Configuration part of the upstream file.
+    :param branch: Name of the branch.
+    :return: Paths of the files relative to the root of the Git repository.
     """
-    upstream_path = repository_dir / get_relative_path(local_path)
-    if not upstream_path.is_file():
-        msg = f"upstream file not found: {upstream_path.relative_to(repository_dir)}"
-        raise FileNotFoundError(msg)
-    return upstream_path.read_text()
+    remote_branch = f"{REMOTE}/{branch}"
+    if not branch_exists(repository_dir, remote_branch):
+        return []
+    output = run_git(repository_dir, "ls-tree", "--name-only", "-r", remote_branch).stdout
+    return [Path(line) for line in output.splitlines() if line]
 
 
 def get_relative_path(local_path: Path) -> Path:
@@ -406,19 +500,24 @@ def get_changed_updates(updates: Sequence[FileUpdate], *, dry_run: bool, interac
     """
     changed_updates = []
     for update in updates:
-        display_local = "local" if update.local else "remote"
-        display_path = (update.path.relative_to(update.relative_to) if update.relative_to else update.path).as_posix()
+        display_path = update.display_path
         old_content = update.path.read_text() if update.path.is_file() else ""
-        if old_content == update.text:
-            _logger.info("no changes for %s %s", display_local, display_path)
+        if update.action == FileAction.DELETE:
+            if not update.path.exists():
+                _logger.info("no changes for %s %s (already deleted)", update.display_local, display_path)
+                continue
+        elif old_content == update.text:
+            _logger.info("no changes for %s %s", update.display_local, display_path)
             continue
         changed_updates.append(update)
-        _logger.info("%s %s %s", "would update" if dry_run or interactive else "updating", display_local, display_path)
+        _logger.info(
+            "%s %s %s", update.describe_change(prospective=dry_run or interactive), update.display_local, display_path
+        )
         diff_lines = unified_diff(
             old_content.splitlines(),
             update.text.splitlines(),
-            fromfile=f"a/{display_local}/{display_path}",
-            tofile=f"b/{display_local}/{display_path}",
+            fromfile=f"a/{update.display_local}/{display_path}",
+            tofile=f"b/{update.display_local}/{display_path}",
             lineterm="",
             color=True,
         )
@@ -428,24 +527,17 @@ def get_changed_updates(updates: Sequence[FileUpdate], *, dry_run: bool, interac
 
 
 def get_confirmed_updates(
-    repository_dir: Path,
-    computer_branch: str,
-    updates: Sequence[FileUpdate],
-    *,
-    dry_run: bool,
-    interactive: bool,
+    updates: Sequence[FileUpdate], *, dry_run: bool, interactive: bool
 ) -> list[FileUpdate] | None:
     """Log the diffs of the given updates and ask the user for confirmation.
 
-    :param repository_dir: Path of the cloned Git repository.
-    :param computer_branch: Name of the computer branch.
     :param updates: Updates to apply.
     :param dry_run: Whether to log that the files would be updated instead of that they are updated.
     :param interactive: Whether to ask for confirmation. If ``False``, no confirmation is required.
     :return: Updates that change a file, or ``None`` if the user declined to apply the changes.
     """
     changed_updates = get_changed_updates(updates, dry_run=dry_run, interactive=interactive)
-    if not interactive or not (changed_updates or has_commits_to_push(repository_dir, computer_branch)):
+    if not interactive or not changed_updates:
         return changed_updates
     answer = input("Apply these changes? [y/N]\n").strip().lower()
     if answer in {"y", "yes"}:
@@ -461,7 +553,11 @@ def write_updates(updates: Sequence[FileUpdate], *, dry_run: bool) -> None:
     :param dry_run: Whether to not write to local files.
     """
     for update in updates:
-        if not dry_run or not update.local:
+        if update.local and dry_run:
+            continue
+        if update.action == FileAction.DELETE:
+            update.path.unlink(missing_ok=True)
+        else:
             update.path.parent.mkdir(parents=True, exist_ok=True)
             update.path.write_text(update.text, newline="\n")
 
